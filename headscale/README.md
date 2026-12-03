@@ -2,7 +2,7 @@
 
 A Helm chart for deploying Headscale, an open-source implementation of the Tailscale control server.
 
-![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.29.3](https://img.shields.io/badge/AppVersion-0.29.3-informational?style=flat-square)
+![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.29.8](https://img.shields.io/badge/AppVersion-0.29.8-informational?style=flat-square)
 
 ## Client Container
 
@@ -304,7 +304,7 @@ Every workload deployed by the chart (server, UI, and optional client) now inclu
 
 ## Upgrading to headscale 0.29
 
-This chart now ships headscale `v0.29.3`; earlier releases shipped `v0.28.0`.
+This chart now ships headscale `v0.29.8`; earlier releases shipped `v0.28.0`.
 
 **Headscale now enforces a strict upgrade path**: skipping a minor version is
 refused, and so is downgrading. Coming from a chart release that shipped
@@ -333,6 +333,17 @@ Also worth setting when running behind the ingress: headscale 0.29 only honours
 `X-Forwarded-For` / `X-Real-IP` / `True-Client-IP` from CIDRs listed in
 `config.trusted_proxies` (empty by default). Add your ingress controller's pod
 CIDR there if you want real client IPs in the logs.
+
+Patch releases within 0.29 (`v0.29.3` → `v0.29.8`) need no values changes, but note:
+
+- `v0.29.7` is a security release. Upstream also asks you to upgrade your
+  Tailscale clients to v1.104.4 or newer, especially if you use Tailscale SSH;
+  that fix runs in `tailscaled`, not in headscale.
+- Since `v0.29.4`, an invalid `config.oidc.issuer` or a missing
+  `config.oidc.client_id` / `client_secret` makes headscale refuse to start
+  instead of failing at login time.
+- Since `v0.29.7`, metrics are served only on `config.metrics_listen_addr`
+  (headscale's default `127.0.0.1:9090`), no longer through the Noise protocol.
 
 ## Installing the Chart
 
@@ -405,7 +416,7 @@ $ helm install my-release foo-bar/headscale
 | fullnameOverride | string | <code>""</code> |  |
 | image.pullPolicy | string | <code>"IfNotPresent"</code> |  |
 | image.repository | string | <code>"headscale/<wbr>headscale"</code> |  |
-| image.tag | string | <code>"v0.29.3"</code> |  |
+| image.tag | string | <code>"v0.29.8"</code> |  |
 | imagePullSecrets | list | <code>[]</code> |  |
 | ingress.annotations | object | <code>{}</code> |  |
 | ingress.className | string | <code>"nginx"</code> |  |
