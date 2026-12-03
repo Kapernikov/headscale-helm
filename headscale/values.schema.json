@@ -4,6 +4,10 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "global": {
+      "description": "Helm global values, passed in by a parent chart or by tools such as Rancher (global.cattle.*). Not used by this chart.",
+      "type": "object"
+    },
     "server": {
       "type": "object",
       "additionalProperties": false,
