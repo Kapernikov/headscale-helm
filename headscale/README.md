@@ -2,7 +2,7 @@
 
 A Helm chart for deploying Headscale, an open-source implementation of the Tailscale control server.
 
-![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.29.8](https://img.shields.io/badge/AppVersion-0.29.8-informational?style=flat-square)
+![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.29.9](https://img.shields.io/badge/AppVersion-0.29.9-informational?style=flat-square)
 
 ## Client Container
 
@@ -43,6 +43,28 @@ By default, tailscale enables `--accept-dns`, meaning it will configure the node
 **In DaemonSet mode, this modifies the host's DNS configuration.** If your nodes use `systemd-resolved`, tailscale integrates cleanly via split-DNS. If your nodes do **not** use `systemd-resolved` (e.g. Talos Linux, Alpine-based nodes, many minimal distributions), tailscale will overwrite `/etc/resolv.conf`, breaking all non-tailscale DNS resolution including cluster DNS.
 
 **Recommendation:** When using DaemonSet mode, always set `client.acceptDns: false` unless you have verified that your nodes support split-DNS via `systemd-resolved`.
+
+### Firewall mode and extra environment (`client.firewallMode`, `client.extraEnv`)
+
+tailscaled programs netfilter (the `ts-*` chains that do SNAT and forwarding for
+subnet routes and exit nodes). The `tailscale/tailscale` image links `iptables` to
+`iptables-legacy`; on hosts whose kernel has no legacy xtables (for example **Talos
+Linux**), tailscaled then logs `iptables -t filter -N ts-input ... exit status 3`
+and creates no chains. Routes still show as approved and primary, but traffic from
+the tailnet to the advertised subnets is dropped. Set `client.firewallMode:
+nftables` (which sets `TS_DEBUG_FIREWALL_MODE`) to fix this; `auto` and `iptables`
+are also accepted, and leaving it empty keeps tailscale's default.
+
+`client.extraEnv` adds any other environment variables to the tailscale container,
+in both Deployment and DaemonSet mode:
+
+```yaml
+client:
+  firewallMode: nftables
+  extraEnv:
+    - name: TS_DEBUG_MTU
+      value: "1280"
+```
 
 ## Client-only mode (join an external headscale)
 
@@ -304,7 +326,7 @@ Every workload deployed by the chart (server, UI, and optional client) now inclu
 
 ## Upgrading to headscale 0.29
 
-This chart now ships headscale `v0.29.8`; earlier releases shipped `v0.28.0`.
+This chart now ships headscale `v0.29.9`; earlier releases shipped `v0.28.0`.
 
 **Headscale now enforces a strict upgrade path**: skipping a minor version is
 refused, and so is downgrading. Coming from a chart release that shipped
@@ -334,7 +356,7 @@ Also worth setting when running behind the ingress: headscale 0.29 only honours
 `config.trusted_proxies` (empty by default). Add your ingress controller's pod
 CIDR there if you want real client IPs in the logs.
 
-Patch releases within 0.29 (`v0.29.3` → `v0.29.8`) need no values changes, but note:
+Patch releases within 0.29 (`v0.29.3` → `v0.29.9`) need no values changes, but note:
 
 - `v0.29.7` is a security release. Upstream also asks you to upgrade your
   Tailscale clients to v1.104.4 or newer, especially if you use Tailscale SSH;
@@ -342,6 +364,8 @@ Patch releases within 0.29 (`v0.29.3` → `v0.29.8`) need no values changes, but
 - Since `v0.29.4`, an invalid `config.oidc.issuer` or a missing
   `config.oidc.client_id` / `client_secret` makes headscale refuse to start
   instead of failing at login time.
+- `v0.29.9` is built with Go 1.27.5, fixing vulnerabilities in `net/http`,
+  `encoding/json` and `mime`.
 - Since `v0.29.7`, metrics are served only on `config.metrics_listen_addr`
   (headscale's default `127.0.0.1:9090`), no longer through the Noise protocol.
 
@@ -367,6 +391,8 @@ $ helm install my-release foo-bar/headscale
 | client.daemonset | bool | <code>false</code> | Run the client as a DaemonSet with hostNetwork, giving every node direct tailnet connectivity. Useful when nodes need to reach tailnet IPs directly (e.g. pulling images from a private registry on the tailnet). WARNING: DaemonSet mode uses hostNetwork and runs privileged on every node, modifying the host network stack. Combined with accept-dns (on by default), this can replace the node's DNS resolver and break cluster DNS on distributions without split-DNS support (e.g. Talos Linux). See client.acceptDns. |
 | client.enabled | bool | <code>true</code> | Enable or disable the tailscale client container. |
 | client.exitNode | bool | <code>false</code> | Enable exit node functionality. When set to true, the client will advertise itself as an exit node. This requires advertiseRoutes to include at least 0.0.0.0/0 and/or ::/0. |
+| client.extraEnv | list | <code>[]</code> | Extra environment variables for the tailscale container (list of EnvVar, valueFrom allowed). Applies to both the Deployment and the DaemonSet. |
+| client.firewallMode | string | <code>""</code> | Netfilter backend for tailscaled (sets TS_DEBUG_FIREWALL_MODE). One of "auto", "iptables", "nftables"; empty leaves tailscale's default. Set "nftables" on hosts whose kernel lacks legacy xtables (e.g. Talos), where the image's default iptables-legacy fails to create the ts-* chains and subnet routing silently breaks. |
 | client.image.pullPolicy | string | <code>"IfNotPresent"</code> |  |
 | client.image.repository | string | <code>"tailscale/<wbr>tailscale"</code> |  |
 | client.image.tag | string | <code>"stable"</code> |  |
@@ -416,7 +442,7 @@ $ helm install my-release foo-bar/headscale
 | fullnameOverride | string | <code>""</code> |  |
 | image.pullPolicy | string | <code>"IfNotPresent"</code> |  |
 | image.repository | string | <code>"headscale/<wbr>headscale"</code> |  |
-| image.tag | string | <code>"v0.29.8"</code> |  |
+| image.tag | string | <code>"v0.29.9"</code> |  |
 | imagePullSecrets | list | <code>[]</code> |  |
 | ingress.annotations | object | <code>{}</code> |  |
 | ingress.className | string | <code>"nginx"</code> |  |
@@ -504,4 +530,4 @@ $ helm install my-release foo-bar/headscale
 | ui.service.type | string | <code>"ClusterIP"</code> |  |
 
 ----------------------------------------------
-Autogenerated from chart metadata using [helm-docs v1.14.2](https://github.com/norwoodj/helm-docs/releases/v1.14.2)
+Autogenerated from chart metadata using [helm-docs v1.16.1](https://github.com/norwoodj/helm-docs/releases/v1.16.1)

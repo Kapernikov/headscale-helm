@@ -15,7 +15,7 @@ image:
   repository: headscale/headscale
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
-  tag: "v0.29.8"
+  tag: "v0.29.9"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -273,6 +273,10 @@ client:
   advertiseRoutes: []
   # -- Run the client as a DaemonSet with hostNetwork, giving every node direct tailnet connectivity. Useful when nodes need to reach tailnet IPs directly (e.g. pulling images from a private registry on the tailnet). WARNING: DaemonSet mode uses hostNetwork and runs privileged on every node, modifying the host network stack. Combined with accept-dns (on by default), this can replace the node's DNS resolver and break cluster DNS on distributions without split-DNS support (e.g. Talos Linux). See client.acceptDns.
   daemonset: false
+  # -- Netfilter backend for tailscaled (sets TS_DEBUG_FIREWALL_MODE). One of "auto", "iptables", "nftables"; empty leaves tailscale's default. Set "nftables" on hosts whose kernel lacks legacy xtables (e.g. Talos), where the image's default iptables-legacy fails to create the ts-* chains and subnet routing silently breaks.
+  firewallMode: ""
+  # -- Extra environment variables for the tailscale container (list of EnvVar, valueFrom allowed). Applies to both the Deployment and the DaemonSet.
+  extraEnv: []
   # -- Enable exit node functionality. When set to true, the client will advertise itself as an exit node. This requires advertiseRoutes to include at least 0.0.0.0/0 and/or ::/0.
   exitNode: false
   # -- Expiration for the client preauthkey. Headscale defaults to 1h when omitted, which causes the in-cluster client to lose connectivity once the key expires. Set to a long duration to keep the client connected across restarts. The key management job is idempotent and only creates a new key when no valid one exists.

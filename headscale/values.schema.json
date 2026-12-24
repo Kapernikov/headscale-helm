@@ -558,6 +558,26 @@
         "daemonset": {
           "type": "boolean"
         },
+        "firewallMode": {
+          "type": "string",
+          "enum": [
+            "",
+            "auto",
+            "iptables",
+            "nftables"
+          ],
+          "description": "Netfilter backend for tailscaled (TS_DEBUG_FIREWALL_MODE). Empty = tailscale default."
+        },
+        "extraEnv": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ]
+          },
+          "description": "Extra environment variables for the tailscale container."
+        },
         "exitNode": {
           "type": "boolean"
         },
