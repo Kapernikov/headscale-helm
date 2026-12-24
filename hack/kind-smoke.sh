@@ -118,7 +118,7 @@ if [[ ${WITH_EXTERNAL_CLIENT:-0} -eq 1 ]]; then
   WITH_EXTERNAL_CLIENT=1
 fi
 
-REQUIRED_BINS=(kind kubectl helm)
+REQUIRED_BINS=(kind kubectl helm jq)
 if [[ $WITH_TLS -eq 1 ]]; then
   REQUIRED_BINS+=(openssl)
 fi
@@ -156,6 +156,57 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# Regression check for issue #40: restart the client workload once it has logged
+# in, so the new pod starts from the existing kube state Secret, and require that
+# it becomes Ready and online again. Restarting with stored state made tailscaled
+# dial control twice within two minutes, after which it only tried port 443 and
+# hung forever against a plain-HTTP server.
+assert_client_survives_restart() {
+  local ns=$1 workload=$2
+  echo "[verify:restart] Waiting for the client state Secret in '$ns'"
+  local found=0
+  for _ in $(seq 1 40); do
+    if kubectl get secrets -n "$ns" -o name | grep -q 'secret/headscale-client-state'; then
+      found=1
+      break
+    fi
+    sleep 3
+  done
+  if [[ $found -ne 1 ]]; then
+    echo "[ERROR] No client state Secret in '$ns'; cannot test a restart with existing state" >&2
+    exit 1
+  fi
+
+  echo "[verify:restart] Restarting $workload in '$ns'"
+  kubectl rollout restart "$workload" -n "$ns"
+  if ! kubectl rollout status "$workload" -n "$ns" --timeout=3m; then
+    echo "[ERROR] $workload did not become Ready again after a restart (issue #40)" >&2
+    kubectl get pods -n "$ns" -l app.kubernetes.io/component=client >&2 || true
+    local pod
+    for pod in $(kubectl get pods -n "$ns" -l app.kubernetes.io/component=client -o name); do
+      kubectl logs "$pod" -n "$ns" -c tailscale --tail=15 >&2 2>/dev/null || true
+    done
+    exit 1
+  fi
+
+  local pod online=""
+  pod=$(kubectl get pods -n "$ns" -l app.kubernetes.io/component=client -o json |
+    jq -r '[.items[] | select(.metadata.deletionTimestamp == null)][0].metadata.name')
+  for _ in $(seq 1 30); do
+    online=$(kubectl exec -n "$ns" "$pod" -c tailscale -- \
+      tailscale --socket=/var/run/tailscale/tailscaled.sock status --json 2>/dev/null |
+      jq -r '.Self.Online' 2>/dev/null || true)
+    [[ "$online" == "true" ]] && break
+    sleep 2
+  done
+  if [[ "$online" != "true" ]]; then
+    echo "[ERROR] Restarted client $pod is not online (Self.Online=$online)" >&2
+    kubectl logs "$pod" -n "$ns" -c tailscale --tail=20 >&2 2>/dev/null || true
+    exit 1
+  fi
+  echo "[verify:restart] Restarted client $pod is Ready and online"
+}
 
 # TLS flags imply client
 if [[ $WITH_TLS -eq 1 || $WITH_TLS_SIDECAR -eq 1 ]]; then
@@ -290,6 +341,12 @@ if [[ $WITH_CLIENT -eq 1 || $WITH_CLIENT_DAEMONSET -eq 1 ]]; then
   else
     echo "[kubectl] Checking client deployment readiness"
     kubectl rollout status deployment/headscale-client -n headscale --timeout=3m
+  fi
+
+  if [[ $WITH_CLIENT_DAEMONSET -eq 1 ]]; then
+    assert_client_survives_restart headscale daemonset/headscale-client
+  else
+    assert_client_survives_restart headscale deployment/headscale-client
   fi
 fi
 
@@ -643,7 +700,7 @@ if [[ $WITH_TLS -eq 1 ]]; then
 
   echo "[verify:tls] Checking client logs for CA trust message"
   CLIENT_POD=$(kubectl get pods -n headscale -l app.kubernetes.io/component=client -o jsonpath='{.items[0].metadata.name}')
-  CLIENT_LOGS=$(kubectl logs "$CLIENT_POD" -n headscale --tail=50 2>/dev/null || true)
+  CLIENT_LOGS=$(kubectl logs "$CLIENT_POD" -n headscale -c tailscale 2>/dev/null || true)
   if grep -q 'Trusting CA from TLS secret' <<<"$CLIENT_LOGS"; then
     echo "[verify:tls] Client correctly trusts CA from TLS secret"
   else
@@ -749,7 +806,7 @@ if [[ $WITH_TLS_SIDECAR -eq 1 ]]; then
   fi
 
   echo "[verify:tls-sidecar] Checking client logs for TOFU trust message"
-  CLIENT_LOGS=$(kubectl logs "$CLIENT_POD" -n headscale --tail=50 2>/dev/null || true)
+  CLIENT_LOGS=$(kubectl logs "$CLIENT_POD" -n headscale -c tailscale 2>/dev/null || true)
   if grep -q 'Trusting sidecar TLS certificate (TOFU)' <<<"$CLIENT_LOGS"; then
     echo "[verify:tls-sidecar] Client correctly trusted sidecar cert via TOFU"
   else
@@ -917,6 +974,8 @@ EOF
     kubectl logs "$CLI_POD" -n "$CLI_NS" --tail=30 2>/dev/null || true
     exit 1
   fi
+
+  assert_client_survives_restart "$CLI_NS" daemonset/headscale-client
 
   echo "[external:verify] Confirming the server sees the joined node"
   if kubectl exec -n "$SRV_NS" "$SRV_POD" -c headscale -- headscale nodes list -o json | jq -e 'length >= 1' >/dev/null; then

@@ -225,6 +225,8 @@ spec:
 
 When `tls.secretName` is empty and no ingress is enabled, everything stays HTTP. This is the default and works for pinned older tailscale versions that don't have the reconnect bug.
 
+With current tailscale versions the trigger is a second control-server dial within two minutes of the first: tailscaled then tries only port 443, where nothing listens in this mode. On a pod restart the client already has its state, so the chart applies settings with `tailscale set` instead of logging in again with `tailscale up --authkey`. A restarted client therefore reconnects over plain HTTP. Other reconnects, such as after the headscale server restarts, can still get stuck, so use Mode A or B in production.
+
 ### TLS Decision Logic
 
 | `ingress.enabled` | `tls.secretName` | `client.enabled` | Result |

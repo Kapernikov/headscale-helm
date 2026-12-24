@@ -223,47 +223,90 @@ spec:
           {{- else }}
           tailscaled --state=kube:{{ $fullname }}-client-state --socket=/var/run/tailscale/tailscaled.sock &
           {{- end }}
+          TAILSCALED_PID=$!
+          TS="tailscale --socket=/var/run/tailscale/tailscaled.sock"
 
-          # If key exists, perform login; otherwise keep running and allow later manual login
-          if [ -s "$AUTH_FILE" ]; then
+          {{- if $external }}
+          LOGIN_SERVER={{ .Values.client.loginServer | quote }}
+          {{- else if and $useHttps $isDaemonSet }}
+          LOGIN_SERVER="https://{{ $fullname }}.{{ .Release.Namespace }}.svc.cluster.local:443"
+          {{- else if $useHttps }}
+          LOGIN_SERVER="https://{{ $fullname }}:443"
+          {{- else if $isDaemonSet }}
+          LOGIN_SERVER="http://{{ $fullname }}.{{ .Release.Namespace }}.svc.cluster.local:8080"
+          {{- else }}
+          LOGIN_SERVER="http://{{ $fullname }}:8080"
+          {{- end }}
+
+          # Settings applied on every start, whether this is a first login or not.
+          set -- --hostname={{ .Chart.Name }}-client{{ if $isDaemonSet }}-${NODE_NAME}{{ end }}
+          {{- if and (ne (.Values.client.acceptDns | toString) "") (ne (.Values.client.acceptDns | toString) "unset") }}
+          set -- "$@" --accept-dns={{ .Values.client.acceptDns | toString }}
+          {{- end }}
+          {{- if and (ne (.Values.client.acceptRoutes | toString) "") (ne (.Values.client.acceptRoutes | toString) "unset") }}
+          set -- "$@" --accept-routes={{ .Values.client.acceptRoutes | toString }}
+          {{- end }}
+          set -- "$@" --advertise-routes={{ .Values.client.advertiseRoutes | join "," }}
+          set -- "$@" --advertise-exit-node={{ if .Values.client.exitNode }}true{{ else }}false{{ end }}
+
+          # Wait for tailscaled to load its state. With a state Secret from an
+          # earlier run it already has a node key and logs in on its own.
+          BACKEND_STATE=""
+          HAVE_NODE_KEY=false
+          for i in $(seq 1 60); do
+            ST=$($TS status --json 2>/dev/null || true)
+            BACKEND_STATE=$(printf '%s\n' "$ST" | sed -n 's/^ *"BackendState": "\([A-Za-z]*\)".*/\1/p' | head -n1)
+            if printf '%s\n' "$ST" | grep -q '"HaveNodeKey": true'; then
+              HAVE_NODE_KEY=true
+            fi
+            case "$BACKEND_STATE" in
+              ""|NoState) sleep 1 ;;
+              *) break ;;
+            esac
+          done
+          CURRENT_SERVER=$($TS debug prefs 2>/dev/null | sed -n 's/^[[:space:]]*"ControlURL": "\(.*\)",$/\1/p' | head -n1)
+          echo "[client] login-server=$LOGIN_SERVER; tailscaled state: backend=${BACKEND_STATE:-unknown} nodeKey=$HAVE_NODE_KEY stored-server=${CURRENT_SERVER:-none}"
+
+          LOGGED_IN=false
+          case "$BACKEND_STATE" in
+            Starting|Running|NeedsMachineAuth)
+              if [ "$HAVE_NODE_KEY" = true ] && [ "$CURRENT_SERVER" = "$LOGIN_SERVER" ]; then
+                LOGGED_IN=true
+              fi
+              ;;
+          esac
+
+          if [ "$LOGGED_IN" = true ]; then
+            # Already logged in: only update the settings. 'tailscale up --authkey'
+            # would restart the control client, and a second control dial within
+            # two minutes makes tailscaled try only port 443 for the login server.
+            # In plain-HTTP mode nothing listens there, so the client never
+            # reconnects (issue #40). 'tailscale set' keeps the running session.
+            echo "[client] Already logged in; applying settings with tailscale set"
+            $TS set "$@" || true
+          elif [ -s "$AUTH_FILE" ]; then
             AUTH_KEY=$(cat "$AUTH_FILE")
+            case "$HAVE_NODE_KEY:$BACKEND_STATE:$LOGIN_SERVER" in
+              true:Stopped:*) ;;
+              true:*:http://*)
+                # tailscaled already contacted the server with its stored node key
+                # and was told to log in again (e.g. the node was deleted in
+                # headscale), so it stopped dialing. Let the two-minute window
+                # pass, or the dial below is forced to port 443 (see above). This
+                # does not help when the server is unreachable: tailscaled keeps
+                # retrying on its own and the window never closes.
+                echo "[client] Stored login was rejected; waiting 125s before tailscale up"
+                sleep 125
+                ;;
+            esac
             echo "[client] Performing tailscale up"
-            {{- if $isDaemonSet }}
-            {{- if $external }}
-            tailscale --socket=/var/run/tailscale/tailscaled.sock up --authkey="$AUTH_KEY" --hostname={{ .Chart.Name }}-client-${NODE_NAME} --login-server={{ .Values.client.loginServer }} \
-            {{- else if $useHttps }}
-            tailscale --socket=/var/run/tailscale/tailscaled.sock up --authkey="$AUTH_KEY" --hostname={{ .Chart.Name }}-client-${NODE_NAME} --login-server=https://{{ $fullname }}.{{ .Release.Namespace }}.svc.cluster.local:443 \
-            {{- else }}
-            tailscale --socket=/var/run/tailscale/tailscaled.sock up --authkey="$AUTH_KEY" --hostname={{ .Chart.Name }}-client-${NODE_NAME} --login-server=http://{{ $fullname }}.{{ .Release.Namespace }}.svc.cluster.local:8080 \
-            {{- end }}
-            {{- else }}
-            {{- if $external }}
-            tailscale --socket=/var/run/tailscale/tailscaled.sock up --authkey="$AUTH_KEY" --hostname={{ .Chart.Name }}-client --login-server={{ .Values.client.loginServer }} \
-            {{- else if $useHttps }}
-            tailscale --socket=/var/run/tailscale/tailscaled.sock up --authkey="$AUTH_KEY" --hostname={{ .Chart.Name }}-client --login-server=https://{{ $fullname }}:443 \
-            {{- else }}
-            tailscale --socket=/var/run/tailscale/tailscaled.sock up --authkey="$AUTH_KEY" --hostname={{ .Chart.Name }}-client --login-server=http://{{ $fullname }}:8080 \
-            {{- end }}
-            {{- end }}
-              {{- if and (ne (.Values.client.acceptDns | toString) "") (ne (.Values.client.acceptDns | toString) "unset") }}
-              --accept-dns={{ .Values.client.acceptDns | toString }} \
-              {{- end }}
-              {{- if and (ne (.Values.client.acceptRoutes | toString) "") (ne (.Values.client.acceptRoutes | toString) "unset") }}
-              --accept-routes={{ .Values.client.acceptRoutes | toString }} \
-              {{- end }}
-              {{- if $hasRoutes }}
-              --advertise-routes={{ .Values.client.advertiseRoutes | join "," }} \
-              {{- end }}
-              {{- if .Values.client.exitNode }}
-              --advertise-exit-node \
-              {{- end }}
-              || true
+            $TS up --authkey="$AUTH_KEY" --login-server="$LOGIN_SERVER" "$@" || true
           else
             echo "[client] No preauth key found after timeout; skipping tailscale up for now."
           fi
 
           # Keep container alive
-          wait $! || true
+          wait "$TAILSCALED_PID" || true
           tail -f /dev/null
         readinessProbe:
           exec:
