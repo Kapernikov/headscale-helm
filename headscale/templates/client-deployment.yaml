@@ -290,8 +290,11 @@ spec:
               true:Stopped:*) ;;
               true:*:http://*)
                 # tailscaled already contacted the server with its stored node key
-                # (e.g. the node was deleted in headscale). Let the two-minute
-                # window pass, or the dial below is forced to port 443 (see above).
+                # and was told to log in again (e.g. the node was deleted in
+                # headscale), so it stopped dialing. Let the two-minute window
+                # pass, or the dial below is forced to port 443 (see above). This
+                # does not help when the server is unreachable: tailscaled keeps
+                # retrying on its own and the window never closes.
                 echo "[client] Stored login was rejected; waiting 125s before tailscale up"
                 sleep 125
                 ;;
