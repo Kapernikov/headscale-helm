@@ -217,6 +217,77 @@ spec:
           fi
           {{- end }}
 
+          {{- if $external }}
+          LOGIN_SERVER={{ .Values.client.loginServer | quote }}
+          CONFIGURED_SERVER=$LOGIN_SERVER
+          SVC_ENV_IP=""
+          {{- else if and $useHttps $isDaemonSet }}
+          CONFIGURED_SERVER=""
+          LOGIN_SERVER="https://{{ $fullname }}.{{ .Release.Namespace }}.svc.cluster.local:443"
+          SVC_ENV_IP=""
+          {{- else if $useHttps }}
+          CONFIGURED_SERVER=""
+          LOGIN_SERVER="https://{{ $fullname }}:443"
+          SVC_ENV_IP=""
+          {{- else }}
+          CONFIGURED_SERVER=""
+          LOGIN_SERVER="http://{{ $fullname }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}"
+          # Service link variable set by the kubelet; avoids a DNS lookup.
+          SVC_ENV_IP="${ {{- $fullname | upper | replace "-" "_" }}_SERVICE_HOST:-}"
+          {{- end }}
+
+          # With an http:// login server on a DNS name, tailscaled keeps port 443
+          # as a fallback. After a second control dial within two minutes it dials
+          # ONLY that port, over TLS (controlhttp forceNoise443). Every failed
+          # retry restarts the two minutes, so once the server is briefly away
+          # (restart, upgrade, client started first) the client never reconnects
+          # (tailscale/tailscale#15008). For http:// with a private IP literal
+          # tailscale drops the 443 fallback entirely (ts2021.NewClient), so for
+          # a Kubernetes Service name we dial its ClusterIP instead. Resolved
+          # here, before tailscaled can touch /etc/resolv.conf.
+          is_private_ip() {
+            case "$1" in
+              10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+              [fF][cCdD][0-9a-fA-F][0-9a-fA-F]:*) return 0 ;;
+            esac
+            return 1
+          }
+          LOGIN_USES_IP=false
+          case "$LOGIN_SERVER" in
+            http://*)
+              LS_REST=${LOGIN_SERVER#http://}
+              LS_HOSTPORT=${LS_REST%%/*}
+              LS_PATH=${LS_REST#"$LS_HOSTPORT"}
+              case "$LS_HOSTPORT" in
+                \[*) LS_HOST=${LS_HOSTPORT%%]*}; LS_HOST=${LS_HOST#[}; LS_PORT=${LS_HOSTPORT#*]} ;;
+                *) LS_HOST=${LS_HOSTPORT%%:*}; LS_PORT=${LS_HOSTPORT#"$LS_HOST"} ;;
+              esac
+              case "$LS_HOST" in
+                *.svc|*.svc.*)
+                  LS_IP=$SVC_ENV_IP
+                  if [ -z "$LS_IP" ]; then
+                    LS_IP=$(getent hosts "$LS_HOST" 2>/dev/null | awk 'NR == 1 { print $1 }')
+                  fi
+                  if [ -z "$LS_IP" ]; then
+                    echo "[client] WARNING: could not resolve $LS_HOST; using $LOGIN_SERVER, whose reconnects can get stuck dialing port 443"
+                  elif ! is_private_ip "$LS_IP"; then
+                    echo "[client] WARNING: $LS_HOST is $LS_IP, not a private address, so tailscale keeps its port 443 fallback; using $LOGIN_SERVER"
+                  else
+                    case "$LS_IP" in *:*) LS_HOST="[$LS_IP]" ;; *) LS_HOST=$LS_IP ;; esac
+                    echo "[client] Dialing the Service IP for $LOGIN_SERVER"
+                    LOGIN_SERVER="http://$LS_HOST$LS_PORT$LS_PATH"
+                    LOGIN_USES_IP=true
+                  fi
+                  ;;
+                *)
+                  if is_private_ip "$LS_HOST"; then
+                    LOGIN_USES_IP=true
+                  fi
+                  ;;
+              esac
+              ;;
+          esac
+
           echo "[client] Starting tailscaled"
           {{- if $isDaemonSet }}
           tailscaled --state=kube:{{ $fullname }}-client-state-${NODE_NAME} --socket=/var/run/tailscale/tailscaled.sock &
@@ -225,18 +296,6 @@ spec:
           {{- end }}
           TAILSCALED_PID=$!
           TS="tailscale --socket=/var/run/tailscale/tailscaled.sock"
-
-          {{- if $external }}
-          LOGIN_SERVER={{ .Values.client.loginServer | quote }}
-          {{- else if and $useHttps $isDaemonSet }}
-          LOGIN_SERVER="https://{{ $fullname }}.{{ .Release.Namespace }}.svc.cluster.local:443"
-          {{- else if $useHttps }}
-          LOGIN_SERVER="https://{{ $fullname }}:443"
-          {{- else if $isDaemonSet }}
-          LOGIN_SERVER="http://{{ $fullname }}.{{ .Release.Namespace }}.svc.cluster.local:8080"
-          {{- else }}
-          LOGIN_SERVER="http://{{ $fullname }}:8080"
-          {{- end }}
 
           # Settings applied on every start, whether this is a first login or not.
           set -- --hostname={{ .Chart.Name }}-client{{ if $isDaemonSet }}-${NODE_NAME}{{ end }}
@@ -268,10 +327,25 @@ spec:
           echo "[client] login-server=$LOGIN_SERVER; tailscaled state: backend=${BACKEND_STATE:-unknown} nodeKey=$HAVE_NODE_KEY stored-server=${CURRENT_SERVER:-none}"
 
           LOGGED_IN=false
+          SERVER_CHANGED=false
           case "$BACKEND_STATE" in
             Starting|Running|NeedsMachineAuth)
-              if [ "$HAVE_NODE_KEY" = true ] && [ "$CURRENT_SERVER" = "$LOGIN_SERVER" ]; then
-                LOGGED_IN=true
+              if [ "$HAVE_NODE_KEY" = true ]; then
+                if [ "$CURRENT_SERVER" = "$LOGIN_SERVER" ]; then
+                  LOGGED_IN=true
+                elif [ -n "$CONFIGURED_SERVER" ] && [ "$CURRENT_SERVER" = "$CONFIGURED_SERVER" ]; then
+                  # Client-only mode, logged in to client.loginServer as written
+                  # (an older chart did not dial the Service IP). Moving to the IP
+                  # needs --force-reauth with the user's authkey, which may be
+                  # single-use or expired by now, and a rejected re-login leaves
+                  # the client logged out. Keep the working login.
+                  echo "[client] Keeping the stored login to $CURRENT_SERVER. To dial $LOGIN_SERVER instead, delete the client state Secret and provide a valid authkey"
+                  LOGIN_SERVER=$CURRENT_SERVER
+                  LOGIN_USES_IP=false
+                  LOGGED_IN=true
+                elif [ -n "$CURRENT_SERVER" ]; then
+                  SERVER_CHANGED=true
+                fi
               fi
               ;;
           esac
@@ -286,21 +360,34 @@ spec:
             $TS set "$@" || true
           elif [ -s "$AUTH_FILE" ]; then
             AUTH_KEY=$(cat "$AUTH_FILE")
-            case "$HAVE_NODE_KEY:$BACKEND_STATE:$LOGIN_SERVER" in
-              true:Stopped:*) ;;
-              true:*:http://*)
-                # tailscaled already contacted the server with its stored node key
-                # and was told to log in again (e.g. the node was deleted in
-                # headscale), so it stopped dialing. Let the two-minute window
-                # pass, or the dial below is forced to port 443 (see above). This
-                # does not help when the server is unreachable: tailscaled keeps
-                # retrying on its own and the window never closes.
-                echo "[client] Stored login was rejected; waiting 125s before tailscale up"
-                sleep 125
-                ;;
-            esac
+            REAUTH=""
+            if [ "$SERVER_CHANGED" = true ]; then
+              # The state is logged in to another URL: an older chart version
+              # (http://<svc>:8080), or a Service IP that has since changed.
+              # tailscaled refuses a new --login-server without --force-reauth.
+              # The authkey re-registers the same machine key, so headscale keeps
+              # the node and its IPs.
+              echo "[client] Stored login server $CURRENT_SERVER differs; re-authenticating"
+              REAUTH="--force-reauth"
+            fi
+            if [ "$LOGIN_USES_IP" != true ]; then
+              case "$HAVE_NODE_KEY:$BACKEND_STATE:$LOGIN_SERVER" in
+                true:Stopped:*) ;;
+                true:*:http://*)
+                  # tailscaled already dialed the server with its stored node key
+                  # (and was told to log in again, or is on another URL). Let the
+                  # two-minute window pass, or the dial below is forced to port
+                  # 443 (see above). This does not help when the server is
+                  # unreachable: tailscaled keeps retrying on its own and the
+                  # window never closes. Not needed for a private IP literal,
+                  # which has no 443 fallback.
+                  echo "[client] tailscaled already dialed the login server; waiting 125s before tailscale up"
+                  sleep 125
+                  ;;
+              esac
+            fi
             echo "[client] Performing tailscale up"
-            $TS up --authkey="$AUTH_KEY" --login-server="$LOGIN_SERVER" "$@" || true
+            $TS up $REAUTH --authkey="$AUTH_KEY" --login-server="$LOGIN_SERVER" "$@" || true
           else
             echo "[client] No preauth key found after timeout; skipping tailscale up for now."
           fi

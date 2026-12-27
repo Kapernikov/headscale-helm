@@ -235,6 +235,56 @@ assert_client_cluster_dns() {
   done
 }
 
+# Wait until every running client pod in $1 reports Self.Online=true, for up to
+# $2 seconds. Prints the pods that never came online and returns 1 on timeout.
+wait_clients_online() {
+  local ns=$1 timeout=$2 deadline pods pod online pending
+  deadline=$((SECONDS + timeout))
+  while :; do
+    pending=""
+    pods=$(kubectl get pods -n "$ns" -l app.kubernetes.io/component=client -o json |
+      jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+    for pod in $pods; do
+      online=$(kubectl exec -n "$ns" "$pod" -c tailscale -- \
+        tailscale --socket=/var/run/tailscale/tailscaled.sock status --json 2>/dev/null |
+        jq -r '.Self.Online' 2>/dev/null || true)
+      [[ "$online" == "true" ]] || pending+=" $pod"
+    done
+    if [[ -n "$pods" && -z "$pending" ]]; then
+      return 0
+    fi
+    if (( SECONDS >= deadline )); then
+      for pod in ${pending:-$pods}; do
+        echo "[ERROR] client $pod in '$ns' is not online; last log lines:" >&2
+        kubectl logs "$pod" -n "$ns" -c tailscale --tail=15 >&2 2>/dev/null || true
+      done
+      return 1
+    fi
+    sleep 5
+  done
+}
+
+# Restart the headscale server in $2 and require the clients in $1 to come back
+# online. With a plain-HTTP login server on a DNS name, the client's reconnect
+# dials within two minutes of each other are forced to port 443 (TLS), where
+# nothing listens, and the client never recovers (tailscale/tailscale#15008).
+assert_client_survives_server_restart() {
+  local ns=$1 server_ns=$2
+  echo "[verify:server-restart] Waiting for the clients in '$ns' to be online"
+  if ! wait_clients_online "$ns" 120; then
+    echo "[ERROR] clients in '$ns' were not online before the server restart" >&2
+    exit 1
+  fi
+  echo "[verify:server-restart] Restarting deployment/headscale in '$server_ns'"
+  kubectl rollout restart deployment/headscale -n "$server_ns"
+  kubectl rollout status deployment/headscale -n "$server_ns" --timeout=3m
+  if ! wait_clients_online "$ns" 180; then
+    echo "[ERROR] clients in '$ns' did not reconnect after the headscale server restarted" >&2
+    exit 1
+  fi
+  echo "[verify:server-restart] Clients in '$ns' are online again after the server restart"
+}
+
 # TLS flags imply client
 if [[ $WITH_TLS -eq 1 || $WITH_TLS_SIDECAR -eq 1 ]]; then
   WITH_CLIENT=1
@@ -376,6 +426,7 @@ if [[ $WITH_CLIENT -eq 1 || $WITH_CLIENT_DAEMONSET -eq 1 ]]; then
     assert_client_survives_restart headscale deployment/headscale-client
   fi
   assert_client_cluster_dns headscale
+  assert_client_survives_server_restart headscale headscale
 fi
 
 echo "[verify] Ensuring extra_records_path is present in rendered config"
@@ -1005,6 +1056,26 @@ EOF
 
   assert_client_survives_restart "$CLI_NS" daemonset/headscale-client
   assert_client_cluster_dns "$CLI_NS"
+  assert_client_survives_server_restart "$CLI_NS" "$SRV_NS"
+
+  # A client that starts while headscale is unreachable retries on its own; with
+  # a plain-HTTP DNS URL those retries are forced to port 443 and never reach the
+  # server once it is back. Keep the server away for longer than tailscaled's
+  # two-minute window, then require the client to connect.
+  echo "[external:verify] Starting the client while the server is scaled to 0"
+  kubectl scale deployment/headscale -n "$SRV_NS" --replicas=0
+  kubectl wait --for=delete pod -l app.kubernetes.io/component=server -n "$SRV_NS" --timeout=2m 2>/dev/null || true
+  kubectl delete pod -n "$CLI_NS" -l app.kubernetes.io/component=client --wait=true
+  echo "[external:verify] Keeping the server down for 150s"
+  sleep 150
+  kubectl scale deployment/headscale -n "$SRV_NS" --replicas=1
+  kubectl rollout status deployment/headscale -n "$SRV_NS" --timeout=3m
+  if ! wait_clients_online "$CLI_NS" 180; then
+    echo "[ERROR] a client started while the server was down did not connect once it was back" >&2
+    exit 1
+  fi
+  echo "[external:verify] Client connected after the server came back"
+  SRV_POD=$(kubectl get pods -n "$SRV_NS" -l app.kubernetes.io/component=server -o jsonpath='{.items[0].metadata.name}')
 
   echo "[external:verify] Confirming the server sees the joined node"
   if kubectl exec -n "$SRV_NS" "$SRV_POD" -c headscale -- headscale nodes list -o json | jq -e 'length >= 1' >/dev/null; then

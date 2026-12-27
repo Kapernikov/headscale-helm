@@ -207,9 +207,19 @@ spec:
 
 ### Mode C: No TLS (legacy)
 
-When `tls.secretName` is empty and no ingress is enabled, everything stays HTTP. This is the default and works for pinned older tailscale versions that don't have the reconnect bug.
+When `tls.secretName` is empty and no ingress is enabled, everything stays HTTP. This is the default.
 
-With current tailscale versions the trigger is a second control-server dial within two minutes of the first: tailscaled then tries only port 443, where nothing listens in this mode. On a pod restart the client already has its state, so the chart applies settings with `tailscale set` instead of logging in again with `tailscale up --authkey`. A restarted client therefore reconnects over plain HTTP. Other reconnects, such as after the headscale server restarts, can still get stuck, so use Mode A or B in production.
+With current tailscale versions the trigger is a second control-server dial within two minutes of the first: for an `http://` login server on a DNS name, tailscaled then dials only port 443, over TLS, where nothing listens in this mode. Every failed retry restarts the two minutes, so without a workaround the client never reconnects after the server was away (a headscale restart or upgrade, or a client that starts before the server). tailscale skips the port 443 fallback entirely when the `http://` URL holds a private IP address, so in this mode the client logs in to `http://<Service ClusterIP>:<service.port>` instead of the Service name:
+
+- The startup script reads the ClusterIP from the `<FULLNAME>_SERVICE_HOST` variable the kubelet sets (or resolves `<fullname>.<namespace>.svc` if service links are off) before tailscaled starts. The control connection then does not depend on DNS either.
+- The ClusterIP must be a private address (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`), because that is what tailscale checks. If your Service CIDR is outside these ranges (some clusters use `100.64.0.0/10`), the script logs a warning and keeps the DNS URL, and reconnects can get stuck as before. Use Mode A or B there.
+- A client whose state is logged in to another URL (an older chart version used `http://<fullname>:8080`, or the Service was recreated with a new ClusterIP) logs in again with `tailscale up --force-reauth` and the authkey. headscale keeps the node, its name and its IPs.
+- If the Service is recreated while the client runs, the client keeps dialing the old IP until its pod restarts.
+- On a pod restart the client already has its state, so the chart applies settings with `tailscale set` instead of logging in again with `tailscale up --authkey`.
+
+The same applies in client-only mode (`server.enabled=false`) when `client.loginServer` is an `http://` URL on a Kubernetes Service name (a host ending in `.svc` or containing `.svc.`): the client dials that Service's ClusterIP. A client-only client that is already logged in with the URL as written (for example by an older chart version) keeps that login, because moving it would need a re-login with your authkey, which may be single-use or expired. Such a client stays affected by the port 443 fallback; to move it, delete its `<fullname>-client-state[-<node>]` Secret and provide a valid authkey. Any other `http://` DNS name is used as given and is still affected by the port 443 fallback; use `https://` or a private IP address for such servers.
+
+The control protocol itself is Noise-encrypted, but the client fetches the server's Noise key over plain HTTP, so Mode A or B is still recommended in production.
 
 ### TLS Decision Logic
 
@@ -218,7 +228,7 @@ With current tailscale versions the trigger is a second control-server dial with
 | true | set | true | Ingress uses secret for external TLS. Sidecar handles internal TLS. Client uses TOFU. |
 | true | unset | true | Ingress HTTP-only. Sidecar handles internal TLS. Client uses TOFU. |
 | false | set | true | Headscale serves TLS natively. Client trusts `ca.crt` from secret. |
-| false | unset | true | Plain HTTP (legacy). |
+| false | unset | true | Plain HTTP. Client dials the Service ClusterIP (see Mode C). |
 | any | any | false | No client deployed. TLS config only affects external access. |
 
 ## Persistence
