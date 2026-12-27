@@ -265,8 +265,8 @@ client:
     repository: tailscale/tailscale
     pullPolicy: IfNotPresent
     tag: "stable"
-  # -- Override accept-dns flag. In daemonset mode this rewrites the host /etc/resolv.conf. On nodes without split-DNS (e.g. Talos) this breaks cluster DNS. Set to false unless your nodes use systemd-resolved.
-  acceptDns: "unset"
+  # -- tailscale --accept-dns for the in-cluster client. Defaults to false: with true, tailscaled points the client pod's /etc/resolv.conf at MagicDNS (100.100.100.100), which forwards to headscale's global nameservers, so *.svc.cluster.local names stop resolving in the client, including the headscale Service it logs in to. Set true only if the client itself must resolve MagicDNS names. "unset" passes no flag, so tailscale keeps the stored preference (true on a first login).
+  acceptDns: false
   # -- Override accept-routes flag. When true, the client accepts subnet routes advertised by other nodes on the tailnet. Defaults to tailscale's built-in default (false) when left as "unset".
   acceptRoutes: "unset"
   # -- Routes to advertise to the Tailscale network. When configured, IP forwarding is enabled and the client acts as a subnet router. WARNING: Using 0.0.0.0/0 or ::/0 (exit node mode) will also expose all Kubernetes pods and services to clients using this exit node.

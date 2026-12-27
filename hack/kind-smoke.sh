@@ -208,6 +208,33 @@ assert_client_survives_restart() {
   echo "[verify:restart] Restarted client $pod is Ready and online"
 }
 
+# With accept-dns, tailscaled points the client's /etc/resolv.conf at MagicDNS,
+# whose upstreams answer NXDOMAIN for cluster names. The chart defaults to
+# --accept-dns=false; require that cluster names still resolve in every client
+# pod once it is up, by short name (search domains) and as an FQDN.
+assert_client_cluster_dns() {
+  local ns=$1 pod corp
+  for pod in $(kubectl get pods -n "$ns" -l app.kubernetes.io/component=client -o json |
+    jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name'); do
+    corp=$(kubectl exec -n "$ns" "$pod" -c tailscale -- \
+      tailscale --socket=/var/run/tailscale/tailscaled.sock debug prefs 2>/dev/null |
+      jq -r '.CorpDNS' 2>/dev/null || true)
+    if [[ "$corp" != "false" ]]; then
+      echo "[ERROR] client $pod has CorpDNS=$corp; expected accept-dns=false" >&2
+      exit 1
+    fi
+    local name
+    for name in kubernetes.default.svc kubernetes.default.svc.cluster.local; do
+      if ! kubectl exec -n "$ns" "$pod" -c tailscale -- getent hosts "$name" >/dev/null 2>&1; then
+        echo "[ERROR] client $pod cannot resolve $name; its resolv.conf:" >&2
+        kubectl exec -n "$ns" "$pod" -c tailscale -- cat /etc/resolv.conf >&2 || true
+        exit 1
+      fi
+    done
+    echo "[verify:dns] client $pod resolves cluster names (CorpDNS=false)"
+  done
+}
+
 # TLS flags imply client
 if [[ $WITH_TLS -eq 1 || $WITH_TLS_SIDECAR -eq 1 ]]; then
   WITH_CLIENT=1
@@ -348,6 +375,7 @@ if [[ $WITH_CLIENT -eq 1 || $WITH_CLIENT_DAEMONSET -eq 1 ]]; then
   else
     assert_client_survives_restart headscale deployment/headscale-client
   fi
+  assert_client_cluster_dns headscale
 fi
 
 echo "[verify] Ensuring extra_records_path is present in rendered config"
@@ -976,6 +1004,7 @@ EOF
   fi
 
   assert_client_survives_restart "$CLI_NS" daemonset/headscale-client
+  assert_client_cluster_dns "$CLI_NS"
 
   echo "[external:verify] Confirming the server sees the joined node"
   if kubectl exec -n "$SRV_NS" "$SRV_POD" -c headscale -- headscale nodes list -o json | jq -e 'length >= 1' >/dev/null; then

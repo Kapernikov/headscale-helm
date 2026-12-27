@@ -51,23 +51,32 @@ Setting `client.daemonset=true` deploys the client as a DaemonSet with `hostNetw
 
 - **Verify no subnet overlap.** The tailscale CGNAT range (`100.64.0.0/10`) and any subnets advertised by other tailscale nodes must not overlap with your cluster's pod CIDR, service CIDR, or node network. Overlapping ranges will cause unpredictable routing and can make pods or services unreachable.
 - **Have a recovery plan.** DaemonSet mode modifies the host network stack directly. If something goes wrong (misconfigured DNS, route conflicts, tailscale crash), nodes can become unreachable over the cluster network. Ensure you have **out-of-band access** to every node (IPMI, cloud serial console, physical console) before enabling this mode.
-- **Set `client.acceptDns: false`** unless you have verified that all nodes use `systemd-resolved` for split-DNS support. Without this, tailscale will overwrite `/etc/resolv.conf` on the host, breaking cluster DNS and making nodes unresolvable. See the [accept-dns](#accept-dns-clientacceptdns) section below.
+- **Keep `client.acceptDns: false`** (the default). With `true`, tailscale takes over the client pod's DNS and cluster names stop resolving in it. See the [accept-dns](#accept-dns-clientacceptdns) section below.
 - **Cilium users: prevent XDP crash on `tailscale0`.** The DaemonSet creates a `tailscale0` TUN device on each node. Cilium discovers all host interfaces and tries to attach XDP (eBPF) programs to them, but TUN devices do not support XDP. This causes Cilium to crash with `attaching XDP program to interface tailscale0: failed` (level=fatal), taking down pod networking on the node. The simplest fix is to set `loadBalancer.acceleration: best-effort` in your Cilium Helm values — this makes Cilium skip XDP on devices that don't support it instead of crashing. Alternatively, use `devices` to whitelist only the interfaces Cilium should manage, or `bpf.exclude-devices` to blacklist `tailscale0`.
 
 **Warning:** DaemonSet mode uses host networking and runs on every node, directly modifying the host network stack. This means:
 
 - The tailscale interface is created on the **host**, not inside a pod network namespace.
-- By default, tailscale's `--accept-dns` flag is **true**, which rewrites the host's `/etc/resolv.conf` to use tailscale's DNS. On nodes without split-DNS support (e.g. **Talos Linux** or any distribution not using `systemd-resolved`), **this will break cluster DNS and can make nodes unreachable**. Set `client.acceptDns: false` to prevent this.
+- The chart runs the client with `--accept-dns=false` by default (`client.acceptDns`), so tailscale leaves DNS alone.
 - IP forwarding (`net.ipv4.ip_forward`) is already enabled on Kubernetes nodes, so the chart does not set it in DaemonSet mode.
 - **Route advertisement in DaemonSet mode:** When `client.advertiseRoutes` is set together with `client.daemonset=true`, every node will advertise the same routes as a subnet router. Headscale will pick one node as the primary router and use the others as failover. This is usually not what you want — it adds redundant subnet routers without real load balancing. If you need subnet routing, consider using the default Deployment mode (single replica) instead.
 
 ### accept-dns (`client.acceptDns`)
 
-By default, tailscale enables `--accept-dns`, meaning it will configure the node to use tailscale's DNS resolver (MagicDNS). When running in Deployment mode (the default) this only affects the pod's network namespace and is generally harmless.
+The chart passes `--accept-dns=false` to the in-cluster client by default.
 
-**In DaemonSet mode, this modifies the host's DNS configuration.** If your nodes use `systemd-resolved`, tailscale integrates cleanly via split-DNS. If your nodes do **not** use `systemd-resolved` (e.g. Talos Linux, Alpine-based nodes, many minimal distributions), tailscale will overwrite `/etc/resolv.conf`, breaking all non-tailscale DNS resolution including cluster DNS.
+With `--accept-dns=true` (tailscale's own default), tailscaled rewrites the client container's `/etc/resolv.conf` to `nameserver 100.100.100.100` with `search <dns.base_domain>`. MagicDNS forwards every non-tailnet name to headscale's global nameservers (`config.dns.nameservers.global`, `1.1.1.1` and `8.8.8.8` by default), and they answer NXDOMAIN for `*.svc.cluster.local`. The pod's cluster search domains are gone too. In the client this breaks:
 
-**Recommendation:** When using DaemonSet mode, always set `client.acceptDns: false` unless you have verified that your nodes support split-DNS via `systemd-resolved`.
+- every cluster name, including the headscale Service the client logs in to, so the client cannot reconnect after the headscale server restarts;
+- in DaemonSet mode the same, because the kubelet gives a `hostNetwork` pod its own `/etc/resolv.conf` too (`dnsPolicy: ClusterFirstWithHostNet`). The chart does not mount the node's `/etc/resolv.conf` or D-Bus, so tailscaled changes only that per-pod file. In kind the node's own `/etc/resolv.conf` stayed unchanged.
+
+No workload uses the client's resolver: other pods keep cluster DNS, and in DaemonSet mode the node (kubelet, container runtime) keeps its own. MagicDNS in the client only helps the client process itself, so the chart turns it off.
+
+Pushing a split-DNS route for `cluster.local` from headscale (`dns.nameservers.split`) is not a substitute. It applies to the whole tailnet, so every laptop and phone would send `cluster.local` queries to the kube-dns IP, which they usually cannot reach, and the client would still lose its cluster search domains.
+
+Set `client.acceptDns: true` only if the client itself must resolve MagicDNS names. Set `"unset"` to pass no flag, in which case tailscale keeps whatever preference is stored in the client state (`true` on a first login).
+
+**Default changed:** earlier chart releases defaulted to `"unset"`, which meant `true` for a new client. After upgrading, the restarted client applies `--accept-dns=false` to its stored state and its pod resolves cluster names again. To keep the old behaviour, set `client.acceptDns: true`.
 
 ### Firewall mode and extra environment (`client.firewallMode`, `client.extraEnv`)
 
