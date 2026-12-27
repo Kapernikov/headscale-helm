@@ -26,23 +26,38 @@ Setting `client.daemonset=true` deploys the client as a DaemonSet with `hostNetw
 
 - **Verify no subnet overlap.** The tailscale CGNAT range (`100.64.0.0/10`) and any subnets advertised by other tailscale nodes must not overlap with your cluster's pod CIDR, service CIDR, or node network. Overlapping ranges will cause unpredictable routing and can make pods or services unreachable.
 - **Have a recovery plan.** DaemonSet mode modifies the host network stack directly. If something goes wrong (misconfigured DNS, route conflicts, tailscale crash), nodes can become unreachable over the cluster network. Ensure you have **out-of-band access** to every node (IPMI, cloud serial console, physical console) before enabling this mode.
-- **Set `client.acceptDns: false`** unless you have verified that all nodes use `systemd-resolved` for split-DNS support. Without this, tailscale will overwrite `/etc/resolv.conf` on the host, breaking cluster DNS and making nodes unresolvable. See the [accept-dns](#accept-dns-clientacceptdns) section below.
+- **Keep `client.acceptDns: false`** (the default). With `true`, tailscale takes over the client pod's DNS and cluster names stop resolving in it. See the [accept-dns](#accept-dns-clientacceptdns) section below.
 - **Cilium users: prevent XDP crash on `tailscale0`.** The DaemonSet creates a `tailscale0` TUN device on each node. Cilium discovers all host interfaces and tries to attach XDP (eBPF) programs to them, but TUN devices do not support XDP. This causes Cilium to crash with `attaching XDP program to interface tailscale0: failed` (level=fatal), taking down pod networking on the node. The simplest fix is to set `loadBalancer.acceleration: best-effort` in your Cilium Helm values — this makes Cilium skip XDP on devices that don't support it instead of crashing. Alternatively, use `devices` to whitelist only the interfaces Cilium should manage, or `bpf.exclude-devices` to blacklist `tailscale0`.
 
 **Warning:** DaemonSet mode uses host networking and runs on every node, directly modifying the host network stack. This means:
 
 - The tailscale interface is created on the **host**, not inside a pod network namespace.
-- By default, tailscale's `--accept-dns` flag is **true**, which rewrites the host's `/etc/resolv.conf` to use tailscale's DNS. On nodes without split-DNS support (e.g. **Talos Linux** or any distribution not using `systemd-resolved`), **this will break cluster DNS and can make nodes unreachable**. Set `client.acceptDns: false` to prevent this.
+- The chart runs the client with `--accept-dns=false` by default (`client.acceptDns`), so tailscale leaves DNS alone.
 - IP forwarding (`net.ipv4.ip_forward`) is already enabled on Kubernetes nodes, so the chart does not set it in DaemonSet mode.
 - **Route advertisement in DaemonSet mode:** When `client.advertiseRoutes` is set together with `client.daemonset=true`, every node will advertise the same routes as a subnet router. Headscale will pick one node as the primary router and use the others as failover. This is usually not what you want — it adds redundant subnet routers without real load balancing. If you need subnet routing, consider using the default Deployment mode (single replica) instead.
 
 ### accept-dns (`client.acceptDns`)
 
-By default, tailscale enables `--accept-dns`, meaning it will configure the node to use tailscale's DNS resolver (MagicDNS). When running in Deployment mode (the default) this only affects the pod's network namespace and is generally harmless.
+The chart passes `--accept-dns=false` to the in-cluster client by default.
 
-**In DaemonSet mode, this modifies the host's DNS configuration.** If your nodes use `systemd-resolved`, tailscale integrates cleanly via split-DNS. If your nodes do **not** use `systemd-resolved` (e.g. Talos Linux, Alpine-based nodes, many minimal distributions), tailscale will overwrite `/etc/resolv.conf`, breaking all non-tailscale DNS resolution including cluster DNS.
+With `--accept-dns=true` (tailscale's own default), tailscaled rewrites the client container's `/etc/resolv.conf` to `nameserver 100.100.100.100` with `search <dns.base_domain>`. MagicDNS forwards every non-tailnet name to headscale's global nameservers (`config.dns.nameservers.global`, `1.1.1.1` and `8.8.8.8` by default), and they answer NXDOMAIN for `*.svc.cluster.local`. The pod's cluster search domains are gone too. In the client this breaks:
 
-**Recommendation:** When using DaemonSet mode, always set `client.acceptDns: false` unless you have verified that your nodes support split-DNS via `systemd-resolved`.
+- every cluster name, including the headscale Service the client logs in to, so the client cannot reconnect after the headscale server restarts;
+- in DaemonSet mode the same, because the kubelet gives a `hostNetwork` pod its own `/etc/resolv.conf` too (`dnsPolicy: ClusterFirstWithHostNet`). The chart does not mount the node's `/etc/resolv.conf` or D-Bus, so tailscaled changes only that per-pod file. In kind the node's own `/etc/resolv.conf` stayed unchanged.
+
+No workload uses the client's resolver: other pods keep cluster DNS, and in DaemonSet mode the node (kubelet, container runtime) keeps its own. MagicDNS in the client only helps the client process itself, so the chart turns it off.
+
+Pushing a split-DNS route for `cluster.local` from headscale (`dns.nameservers.split`) is not a substitute. It applies to the whole tailnet, so every laptop and phone would send `cluster.local` queries to the kube-dns IP, which they usually cannot reach, and the client would still lose its cluster search domains.
+
+Set `client.acceptDns: true` only if the client itself must resolve MagicDNS names. Set `"unset"` to pass no flag, in which case tailscale keeps whatever preference is stored in the client state (`true` on a first login).
+
+**Default changed:** earlier chart releases defaulted to `"unset"`, which meant `true` for a new client. After upgrading, the restarted client applies `--accept-dns=false` to its stored state and its pod resolves cluster names again. To keep the old behaviour, set `client.acceptDns: true`.
+
+### Client readiness
+
+The client pod is Ready only while tailscaled holds a live session with the control server: `tailscale status --json` must report `BackendState: Running` **and** `Self.Online: true`. `BackendState` alone stays `Running` while the client cannot reach headscale, so a disconnected client used to stay `1/1 Ready`.
+
+The probe runs every 10s and allows 6 failures, so a client turns NotReady after about a minute without a control connection. A headscale restart (typically 10–30s) does not flip it. A client that turns NotReady recovers on its own once the server is back. There is no liveness probe: restarting the client does not bring an unreachable server back, and during a long server outage it would put every client into CrashLoopBackOff.
 
 ### Firewall mode and extra environment (`client.firewallMode`, `client.extraEnv`)
 
@@ -198,9 +213,19 @@ spec:
 
 ### Mode C: No TLS (legacy)
 
-When `tls.secretName` is empty and no ingress is enabled, everything stays HTTP. This is the default and works for pinned older tailscale versions that don't have the reconnect bug.
+When `tls.secretName` is empty and no ingress is enabled, everything stays HTTP. This is the default.
 
-With current tailscale versions the trigger is a second control-server dial within two minutes of the first: tailscaled then tries only port 443, where nothing listens in this mode. On a pod restart the client already has its state, so the chart applies settings with `tailscale set` instead of logging in again with `tailscale up --authkey`. A restarted client therefore reconnects over plain HTTP. Other reconnects, such as after the headscale server restarts, can still get stuck, so use Mode A or B in production.
+With current tailscale versions the trigger is a second control-server dial within two minutes of the first: for an `http://` login server on a DNS name, tailscaled then dials only port 443, over TLS, where nothing listens in this mode. Every failed retry restarts the two minutes, so without a workaround the client never reconnects after the server was away (a headscale restart or upgrade, or a client that starts before the server). tailscale skips the port 443 fallback entirely when the `http://` URL holds a private IP address, so in this mode the client logs in to `http://<Service ClusterIP>:<service.port>` instead of the Service name:
+
+- The startup script reads the ClusterIP from the `<FULLNAME>_SERVICE_HOST` variable the kubelet sets (or resolves `<fullname>.<namespace>.svc` if service links are off) before tailscaled starts. The control connection then does not depend on DNS either.
+- The ClusterIP must be a private address (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`), because that is what tailscale checks. If your Service CIDR is outside these ranges (some clusters use `100.64.0.0/10`), the script logs a warning and keeps the DNS URL, and reconnects can get stuck as before. Use Mode A or B there.
+- A client whose state is logged in to another URL (an older chart version used `http://<fullname>:8080`, or the Service was recreated with a new ClusterIP) logs in again with `tailscale up --force-reauth` and the authkey. headscale keeps the node, its name and its IPs.
+- If the Service is recreated while the client runs, the client keeps dialing the old IP until its pod restarts.
+- On a pod restart the client already has its state, so the chart applies settings with `tailscale set` instead of logging in again with `tailscale up --authkey`.
+
+The same applies in client-only mode (`server.enabled=false`) when `client.loginServer` is an `http://` URL on a Kubernetes Service name (a host ending in `.svc` or containing `.svc.`): the client dials that Service's ClusterIP. A client-only client that is already logged in with the URL as written (for example by an older chart version) keeps that login, because moving it would need a re-login with your authkey, which may be single-use or expired. Such a client stays affected by the port 443 fallback; to move it, delete its `<fullname>-client-state[-<node>]` Secret and provide a valid authkey. Any other `http://` DNS name is used as given and is still affected by the port 443 fallback; use `https://` or a private IP address for such servers.
+
+The control protocol itself is Noise-encrypted, but the client fetches the server's Noise key over plain HTTP, so Mode A or B is still recommended in production.
 
 ### TLS Decision Logic
 
@@ -209,7 +234,7 @@ With current tailscale versions the trigger is a second control-server dial with
 | true | set | true | Ingress uses secret for external TLS. Sidecar handles internal TLS. Client uses TOFU. |
 | true | unset | true | Ingress HTTP-only. Sidecar handles internal TLS. Client uses TOFU. |
 | false | set | true | Headscale serves TLS natively. Client trusts `ca.crt` from secret. |
-| false | unset | true | Plain HTTP (legacy). |
+| false | unset | true | Plain HTTP. Client dials the Service ClusterIP (see Mode C). |
 | any | any | false | No client deployed. TLS config only affects external access. |
 
 ## Persistence
@@ -384,13 +409,13 @@ $ helm install my-release foo-bar/headscale
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| client.acceptDns | string | <code>"unset"</code> | Override accept-dns flag. In daemonset mode this rewrites the host /etc/resolv.conf. On nodes without split-DNS (e.g. Talos) this breaks cluster DNS. Set to false unless your nodes use systemd-resolved. |
+| client.acceptDns | bool | <code>false</code> | tailscale --accept-dns for the in-cluster client. Defaults to false: with true, tailscaled points the client pod's /etc/resolv.conf at MagicDNS (100.100.100.100), which forwards to headscale's global nameservers, so *.svc.cluster.local names stop resolving in the client, including the headscale Service it logs in to. Set true only if the client itself must resolve MagicDNS names. "unset" passes no flag, so tailscale keeps the stored preference (true on a first login). |
 | client.acceptRoutes | string | <code>"unset"</code> | Override accept-routes flag. When true, the client accepts subnet routes advertised by other nodes on the tailnet. Defaults to tailscale's built-in default (false) when left as "unset". |
 | client.advertiseRoutes | list | <code>[]</code> | Routes to advertise to the Tailscale network. When configured, IP forwarding is enabled and the client acts as a subnet router. WARNING: Using 0.0.0.0/0 or ::/0 (exit node mode) will also expose all Kubernetes pods and services to clients using this exit node. |
 | client.authKey | string | <code>""</code> | Inline preauth key for external mode. The chart creates a Secret from it. Mutually exclusive with authKeySecret. Only valid when server.enabled=false. |
 | client.authKeySecret | object | <code>{"key":<wbr>"authkey",<wbr>"name":<wbr>""}</code> | Reference an existing Secret holding the preauth key (external mode). Mutually exclusive with authKey. Only valid when server.enabled=false. |
 | client.caSecretName | string | <code>""</code> | Optional Secret containing a ca.crt to trust the external headscale's TLS certificate (self-signed / private CA). Empty = rely on the system CA bundle (covers Let's Encrypt and other public CAs). Only valid when server.enabled=false. |
-| client.daemonset | bool | <code>false</code> | Run the client as a DaemonSet with hostNetwork, giving every node direct tailnet connectivity. Useful when nodes need to reach tailnet IPs directly (e.g. pulling images from a private registry on the tailnet). WARNING: DaemonSet mode uses hostNetwork and runs privileged on every node, modifying the host network stack. Combined with accept-dns (on by default), this can replace the node's DNS resolver and break cluster DNS on distributions without split-DNS support (e.g. Talos Linux). See client.acceptDns. |
+| client.daemonset | bool | <code>false</code> | Run the client as a DaemonSet with hostNetwork, giving every node direct tailnet connectivity. Useful when nodes need to reach tailnet IPs directly (e.g. pulling images from a private registry on the tailnet). WARNING: DaemonSet mode uses hostNetwork and runs privileged on every node, modifying the host network stack. Keep client.acceptDns false (the default): with true, tailscale rewrites the client pod's own /etc/resolv.conf (the kubelet gives hostNetwork pods their own copy) and cluster names stop resolving in the client. |
 | client.enabled | bool | <code>true</code> | Enable or disable the tailscale client container. |
 | client.exitNode | bool | <code>false</code> | Enable exit node functionality. When set to true, the client will advertise itself as an exit node. This requires advertiseRoutes to include at least 0.0.0.0/0 and/or ::/0. |
 | client.extraEnv | list | <code>[]</code> | Extra environment variables for the tailscale container (list of EnvVar, valueFrom allowed). Applies to both the Deployment and the DaemonSet. |

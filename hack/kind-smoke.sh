@@ -208,6 +208,142 @@ assert_client_survives_restart() {
   echo "[verify:restart] Restarted client $pod is Ready and online"
 }
 
+# With accept-dns, tailscaled points the client's /etc/resolv.conf at MagicDNS,
+# whose upstreams answer NXDOMAIN for cluster names. The chart defaults to
+# --accept-dns=false; require that cluster names still resolve in every client
+# pod once it is up, by short name (search domains) and as an FQDN.
+assert_client_cluster_dns() {
+  local ns=$1 pod corp
+  for pod in $(kubectl get pods -n "$ns" -l app.kubernetes.io/component=client -o json |
+    jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name'); do
+    corp=$(kubectl exec -n "$ns" "$pod" -c tailscale -- \
+      tailscale --socket=/var/run/tailscale/tailscaled.sock debug prefs 2>/dev/null |
+      jq -r '.CorpDNS' 2>/dev/null || true)
+    if [[ "$corp" != "false" ]]; then
+      echo "[ERROR] client $pod has CorpDNS=$corp; expected accept-dns=false" >&2
+      exit 1
+    fi
+    local name
+    for name in kubernetes.default.svc kubernetes.default.svc.cluster.local; do
+      if ! kubectl exec -n "$ns" "$pod" -c tailscale -- getent hosts "$name" >/dev/null 2>&1; then
+        echo "[ERROR] client $pod cannot resolve $name; its resolv.conf:" >&2
+        kubectl exec -n "$ns" "$pod" -c tailscale -- cat /etc/resolv.conf >&2 || true
+        exit 1
+      fi
+    done
+    echo "[verify:dns] client $pod resolves cluster names (CorpDNS=false)"
+  done
+}
+
+# Wait until every running client pod in $1 reports Self.Online=true, for up to
+# $2 seconds. Prints the pods that never came online and returns 1 on timeout.
+wait_clients_online() {
+  local ns=$1 timeout=$2 deadline pods pod online pending
+  deadline=$((SECONDS + timeout))
+  while :; do
+    pending=""
+    pods=$(kubectl get pods -n "$ns" -l app.kubernetes.io/component=client -o json |
+      jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+    for pod in $pods; do
+      online=$(kubectl exec -n "$ns" "$pod" -c tailscale -- \
+        tailscale --socket=/var/run/tailscale/tailscaled.sock status --json 2>/dev/null |
+        jq -r '.Self.Online' 2>/dev/null || true)
+      [[ "$online" == "true" ]] || pending+=" $pod"
+    done
+    if [[ -n "$pods" && -z "$pending" ]]; then
+      return 0
+    fi
+    if (( SECONDS >= deadline )); then
+      for pod in ${pending:-$pods}; do
+        echo "[ERROR] client $pod in '$ns' is not online; last log lines:" >&2
+        kubectl logs "$pod" -n "$ns" -c tailscale --tail=15 >&2 2>/dev/null || true
+      done
+      return 1
+    fi
+    sleep 5
+  done
+}
+
+# Restart the headscale server in $2 and require the clients in $1 to come back
+# online. With a plain-HTTP login server on a DNS name, the client's reconnect
+# dials within two minutes of each other are forced to port 443 (TLS), where
+# nothing listens, and the client never recovers (tailscale/tailscale#15008).
+assert_client_survives_server_restart() {
+  local ns=$1 server_ns=$2
+  echo "[verify:server-restart] Waiting for the clients in '$ns' to be online"
+  if ! wait_clients_online "$ns" 120; then
+    echo "[ERROR] clients in '$ns' were not online before the server restart" >&2
+    exit 1
+  fi
+  local before after started
+  before=$(client_ready_transitions "$ns")
+  started=$SECONDS
+  echo "[verify:server-restart] Restarting deployment/headscale in '$server_ns'"
+  kubectl rollout restart deployment/headscale -n "$server_ns"
+  kubectl rollout status deployment/headscale -n "$server_ns" --timeout=3m
+  if ! wait_clients_online "$ns" 180; then
+    echo "[ERROR] clients in '$ns' did not reconnect after the headscale server restarted" >&2
+    exit 1
+  fi
+  echo "[verify:server-restart] Clients in '$ns' are online again $((SECONDS - started))s after the server restart"
+  # The readiness probe tolerates about a minute offline; a short server
+  # restart must not have flipped any client pod to NotReady and back.
+  after=$(client_ready_transitions "$ns")
+  if [[ "$before" != "$after" ]]; then
+    echo "[ERROR] a client pod changed readiness during a $((SECONDS - started))s server restart (flapping):" >&2
+    echo "[ERROR]   before: $before" >&2
+    echo "[ERROR]   after:  $after" >&2
+    exit 1
+  fi
+  echo "[verify:server-restart] Client pods stayed Ready during the restart"
+}
+
+# Print "<pod>=<Ready lastTransitionTime>" for the running client pods in $1.
+client_ready_transitions() {
+  kubectl get pods -n "$1" -l app.kubernetes.io/component=client -o json |
+    jq -r '[.items[] | select(.metadata.deletionTimestamp == null) |
+      "\(.metadata.name)=\((.status.conditions // [])[] | select(.type == "Ready") | .lastTransitionTime)"] | sort | join(" ")'
+}
+
+# Wait up to $3 seconds for every running client pod in $1 to have Ready=$2.
+wait_clients_ready() {
+  local ns=$1 want=$2 timeout=$3 deadline states
+  deadline=$((SECONDS + timeout))
+  while :; do
+    states=$(kubectl get pods -n "$ns" -l app.kubernetes.io/component=client -o json |
+      jq -r '[.items[] | select(.metadata.deletionTimestamp == null) |
+        ((.status.conditions // [])[] | select(.type == "Ready") | .status)] | unique | join(",")')
+    [[ "$states" == "$want" ]] && return 0
+    (( SECONDS >= deadline )) && return 1
+    sleep 5
+  done
+}
+
+# The client readiness probe must follow the control connection: with the
+# server gone, BackendState stays Running but Self.Online turns false. Scale the
+# server in $2 to 0 and require the clients in $1 to turn NotReady, then bring
+# it back and require them Ready and online again.
+assert_client_readiness_tracks_server() {
+  local ns=$1 server_ns=$2
+  echo "[verify:readiness] Scaling deployment/headscale in '$server_ns' to 0"
+  kubectl scale deployment/headscale -n "$server_ns" --replicas=0
+  if ! wait_clients_ready "$ns" False 240; then
+    echo "[ERROR] client pods in '$ns' stayed Ready with the headscale server down" >&2
+    kubectl get pods -n "$ns" -l app.kubernetes.io/component=client >&2 || true
+    kubectl scale deployment/headscale -n "$server_ns" --replicas=1
+    exit 1
+  fi
+  echo "[verify:readiness] Client pods in '$ns' are NotReady while the server is down"
+  kubectl scale deployment/headscale -n "$server_ns" --replicas=1
+  kubectl rollout status deployment/headscale -n "$server_ns" --timeout=3m
+  if ! wait_clients_ready "$ns" True 180 || ! wait_clients_online "$ns" 60; then
+    echo "[ERROR] client pods in '$ns' did not become Ready and online after the server came back" >&2
+    kubectl get pods -n "$ns" -l app.kubernetes.io/component=client >&2 || true
+    exit 1
+  fi
+  echo "[verify:readiness] Client pods in '$ns' are Ready and online again"
+}
+
 # TLS flags imply client
 if [[ $WITH_TLS -eq 1 || $WITH_TLS_SIDECAR -eq 1 ]]; then
   WITH_CLIENT=1
@@ -348,6 +484,9 @@ if [[ $WITH_CLIENT -eq 1 || $WITH_CLIENT_DAEMONSET -eq 1 ]]; then
   else
     assert_client_survives_restart headscale deployment/headscale-client
   fi
+  assert_client_cluster_dns headscale
+  assert_client_survives_server_restart headscale headscale
+  assert_client_readiness_tracks_server headscale headscale
 fi
 
 echo "[verify] Ensuring extra_records_path is present in rendered config"
@@ -976,6 +1115,28 @@ EOF
   fi
 
   assert_client_survives_restart "$CLI_NS" daemonset/headscale-client
+  assert_client_cluster_dns "$CLI_NS"
+  assert_client_survives_server_restart "$CLI_NS" "$SRV_NS"
+  assert_client_readiness_tracks_server "$CLI_NS" "$SRV_NS"
+
+  # A client that starts while headscale is unreachable retries on its own; with
+  # a plain-HTTP DNS URL those retries are forced to port 443 and never reach the
+  # server once it is back. Keep the server away for longer than tailscaled's
+  # two-minute window, then require the client to connect.
+  echo "[external:verify] Starting the client while the server is scaled to 0"
+  kubectl scale deployment/headscale -n "$SRV_NS" --replicas=0
+  kubectl wait --for=delete pod -l app.kubernetes.io/component=server -n "$SRV_NS" --timeout=2m 2>/dev/null || true
+  kubectl delete pod -n "$CLI_NS" -l app.kubernetes.io/component=client --wait=true
+  echo "[external:verify] Keeping the server down for 150s"
+  sleep 150
+  kubectl scale deployment/headscale -n "$SRV_NS" --replicas=1
+  kubectl rollout status deployment/headscale -n "$SRV_NS" --timeout=3m
+  if ! wait_clients_online "$CLI_NS" 180; then
+    echo "[ERROR] a client started while the server was down did not connect once it was back" >&2
+    exit 1
+  fi
+  echo "[external:verify] Client connected after the server came back"
+  SRV_POD=$(kubectl get pods -n "$SRV_NS" -l app.kubernetes.io/component=server -o jsonpath='{.items[0].metadata.name}')
 
   echo "[external:verify] Confirming the server sees the joined node"
   if kubectl exec -n "$SRV_NS" "$SRV_POD" -c headscale -- headscale nodes list -o json | jq -e 'length >= 1' >/dev/null; then
