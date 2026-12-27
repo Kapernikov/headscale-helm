@@ -275,6 +275,9 @@ assert_client_survives_server_restart() {
     echo "[ERROR] clients in '$ns' were not online before the server restart" >&2
     exit 1
   fi
+  local before after started
+  before=$(client_ready_transitions "$ns")
+  started=$SECONDS
   echo "[verify:server-restart] Restarting deployment/headscale in '$server_ns'"
   kubectl rollout restart deployment/headscale -n "$server_ns"
   kubectl rollout status deployment/headscale -n "$server_ns" --timeout=3m
@@ -282,7 +285,63 @@ assert_client_survives_server_restart() {
     echo "[ERROR] clients in '$ns' did not reconnect after the headscale server restarted" >&2
     exit 1
   fi
-  echo "[verify:server-restart] Clients in '$ns' are online again after the server restart"
+  echo "[verify:server-restart] Clients in '$ns' are online again $((SECONDS - started))s after the server restart"
+  # The readiness probe tolerates about a minute offline; a short server
+  # restart must not have flipped any client pod to NotReady and back.
+  after=$(client_ready_transitions "$ns")
+  if [[ "$before" != "$after" ]]; then
+    echo "[ERROR] a client pod changed readiness during a $((SECONDS - started))s server restart (flapping):" >&2
+    echo "[ERROR]   before: $before" >&2
+    echo "[ERROR]   after:  $after" >&2
+    exit 1
+  fi
+  echo "[verify:server-restart] Client pods stayed Ready during the restart"
+}
+
+# Print "<pod>=<Ready lastTransitionTime>" for the running client pods in $1.
+client_ready_transitions() {
+  kubectl get pods -n "$1" -l app.kubernetes.io/component=client -o json |
+    jq -r '[.items[] | select(.metadata.deletionTimestamp == null) |
+      "\(.metadata.name)=\((.status.conditions // [])[] | select(.type == "Ready") | .lastTransitionTime)"] | sort | join(" ")'
+}
+
+# Wait up to $3 seconds for every running client pod in $1 to have Ready=$2.
+wait_clients_ready() {
+  local ns=$1 want=$2 timeout=$3 deadline states
+  deadline=$((SECONDS + timeout))
+  while :; do
+    states=$(kubectl get pods -n "$ns" -l app.kubernetes.io/component=client -o json |
+      jq -r '[.items[] | select(.metadata.deletionTimestamp == null) |
+        ((.status.conditions // [])[] | select(.type == "Ready") | .status)] | unique | join(",")')
+    [[ "$states" == "$want" ]] && return 0
+    (( SECONDS >= deadline )) && return 1
+    sleep 5
+  done
+}
+
+# The client readiness probe must follow the control connection: with the
+# server gone, BackendState stays Running but Self.Online turns false. Scale the
+# server in $2 to 0 and require the clients in $1 to turn NotReady, then bring
+# it back and require them Ready and online again.
+assert_client_readiness_tracks_server() {
+  local ns=$1 server_ns=$2
+  echo "[verify:readiness] Scaling deployment/headscale in '$server_ns' to 0"
+  kubectl scale deployment/headscale -n "$server_ns" --replicas=0
+  if ! wait_clients_ready "$ns" False 240; then
+    echo "[ERROR] client pods in '$ns' stayed Ready with the headscale server down" >&2
+    kubectl get pods -n "$ns" -l app.kubernetes.io/component=client >&2 || true
+    kubectl scale deployment/headscale -n "$server_ns" --replicas=1
+    exit 1
+  fi
+  echo "[verify:readiness] Client pods in '$ns' are NotReady while the server is down"
+  kubectl scale deployment/headscale -n "$server_ns" --replicas=1
+  kubectl rollout status deployment/headscale -n "$server_ns" --timeout=3m
+  if ! wait_clients_ready "$ns" True 180 || ! wait_clients_online "$ns" 60; then
+    echo "[ERROR] client pods in '$ns' did not become Ready and online after the server came back" >&2
+    kubectl get pods -n "$ns" -l app.kubernetes.io/component=client >&2 || true
+    exit 1
+  fi
+  echo "[verify:readiness] Client pods in '$ns' are Ready and online again"
 }
 
 # TLS flags imply client
@@ -427,6 +486,7 @@ if [[ $WITH_CLIENT -eq 1 || $WITH_CLIENT_DAEMONSET -eq 1 ]]; then
   fi
   assert_client_cluster_dns headscale
   assert_client_survives_server_restart headscale headscale
+  assert_client_readiness_tracks_server headscale headscale
 fi
 
 echo "[verify] Ensuring extra_records_path is present in rendered config"
@@ -1057,6 +1117,7 @@ EOF
   assert_client_survives_restart "$CLI_NS" daemonset/headscale-client
   assert_client_cluster_dns "$CLI_NS"
   assert_client_survives_server_restart "$CLI_NS" "$SRV_NS"
+  assert_client_readiness_tracks_server "$CLI_NS" "$SRV_NS"
 
   # A client that starts while headscale is unreachable retries on its own; with
   # a plain-HTTP DNS URL those retries are forced to port 443 and never reach the

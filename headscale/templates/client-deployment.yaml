@@ -395,16 +395,26 @@ spec:
           # Keep container alive
           wait "$TAILSCALED_PID" || true
           tail -f /dev/null
+        # Ready only while tailscaled holds a live map session with headscale:
+        # Self.Online is set from health.GetInPollNetMap(). BackendState stays
+        # Running while the client cannot reach the server, so it alone kept a
+        # disconnected client Ready. Six failures (about a minute) ride out a
+        # headscale restart without flapping. No liveness probe: restarting the
+        # client does not bring an unreachable server back, and it would put
+        # every client into CrashLoopBackOff during a long server outage.
         readinessProbe:
           exec:
             command:
             - /bin/sh
             - -c
-            - 'tailscale --socket=/var/run/tailscale/tailscaled.sock status --json | grep -q "BackendState.*Running"'
+            - |
+              ST=$(tailscale --socket=/var/run/tailscale/tailscaled.sock status --json --peers=false | tr -d ' \t\n')
+              case "$ST" in *'"BackendState":"Running"'*) ;; *) exit 1 ;; esac
+              printf '%s' "$ST" | grep -q '"Self":{[^}]*"Online":true'
           initialDelaySeconds: 15
           periodSeconds: 10
           timeoutSeconds: 5
-          failureThreshold: 30
+          failureThreshold: 6
         securityContext:
           {{- if and $hasRoutes (not $isDaemonSet) }}
           # Privileged mode required to set sysctl for IP forwarding

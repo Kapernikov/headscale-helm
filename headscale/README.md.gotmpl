@@ -78,6 +78,12 @@ Set `client.acceptDns: true` only if the client itself must resolve MagicDNS nam
 
 **Default changed:** earlier chart releases defaulted to `"unset"`, which meant `true` for a new client. After upgrading, the restarted client applies `--accept-dns=false` to its stored state and its pod resolves cluster names again. To keep the old behaviour, set `client.acceptDns: true`.
 
+### Client readiness
+
+The client pod is Ready only while tailscaled holds a live session with the control server: `tailscale status --json` must report `BackendState: Running` **and** `Self.Online: true`. `BackendState` alone stays `Running` while the client cannot reach headscale, so a disconnected client used to stay `1/1 Ready`.
+
+The probe runs every 10s and allows 6 failures, so a client turns NotReady after about a minute without a control connection. A headscale restart (typically 10–30s) does not flip it. A client that turns NotReady recovers on its own once the server is back. There is no liveness probe: restarting the client does not bring an unreachable server back, and during a long server outage it would put every client into CrashLoopBackOff.
+
 ### Firewall mode and extra environment (`client.firewallMode`, `client.extraEnv`)
 
 tailscaled programs netfilter (the `ts-*` chains that do SNAT and forwarding for
